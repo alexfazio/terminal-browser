@@ -1,0 +1,85 @@
+name: herdr-dist
+
+on:
+  push:
+    branches: [herdr-fix]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux-dist:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-22.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
+          - target: linux-arm64
+            runner: ubuntu-22.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run pixel-kitty unit tests
+        run: cargo test --manifest-path pixel/engine/Cargo.toml -p pixel-kitty
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build pixel TS + native addon
+        run: |
+          pnpm --filter @zenbu-labs/pixel build
+          pnpm --filter @zenbu-labs/pixel build:native -- --release
+
+      - name: Build dist tarball
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          scripts/release.sh "local-${SHORT_SHA}" dev
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herdr-dist-${{ matrix.target }}
+          path: |
+            dist-release/terminal-browser-${{ matrix.target }}.tar.gz
+            dist-release/manifest-${{ matrix.target }}.json
+          if-no-files-found: error
+
+  publish:
+    needs: linux-dist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: herdr-dist-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: Publish prebuilt Linux bundles for herdr-fix commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          TAG="herdr-${SHORT_SHA}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "${{ github.sha }}" --prerelease \
+              --title "herdr-fix ${SHORT_SHA}" \
+              --notes "Prebuilt Linux bundles for alexfazio/terminal-browser@${SHORT_SHA}."
+          fi
+          gh release upload "$TAG" \
+            dist-release/terminal-browser-*.tar.gz \
+            dist-release/manifest-*.json \
+            --clobber

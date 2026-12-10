@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 use std::time::Instant;
 
 use pixel_core::surfaces::Rect;
@@ -51,9 +52,9 @@ struct Slot {
     row1: u32,
     base_id: Option<u32>,
     base_cell_hashes: Vec<[u64; 2]>,
-    base_zero_alpha: Vec<u8>,
+    base_rgba: Arc<Vec<u8>>,
     overlays: Vec<Overlay>,
-    shown: Vec<u8>,
+    shown: Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -97,8 +98,8 @@ impl DoubleBuffer {
                 ids.push(ov.id);
             }
             slot.base_cell_hashes.clear();
-            slot.base_zero_alpha.clear();
-            slot.shown.clear();
+            slot.base_rgba = Arc::new(Vec::new());
+            slot.shown = Arc::new(Vec::new());
         }
         ids
     }
@@ -132,9 +133,9 @@ impl DoubleBuffer {
                     row1: 1 + gy * tile_rows,
                     base_id: None,
                     base_cell_hashes: Vec::new(),
-                    base_zero_alpha: Vec::new(),
+                    base_rgba: Arc::new(Vec::new()),
                     overlays: Vec::new(),
-                    shown: Vec::new(),
+                    shown: Arc::new(Vec::new()),
                 });
                 x += tile_w;
                 gx += 1;
@@ -150,19 +151,20 @@ struct EncodedUpload {
     id: u32,
     col1: u32,
     row1: u32,
+    cell_span: Option<(u32, u32)>,
     raw_bytes: usize,
     transmit_bytes: Vec<u8>,
 }
 
 enum SlotUpdate {
     Clear,
-    ReplaceBase { base_id: u32, base_hashes: Vec<[u64; 2]>, base_zero_alpha: Vec<u8> },
+    ReplaceBase { base_id: u32, base_hashes: Vec<[u64; 2]> },
     ReplaceOverlays { overlays: Vec<Overlay> },
 }
 
 struct EncodedSlot {
     slot_index: usize,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
     uploads: Vec<EncodedUpload>,
     deletes: Vec<u32>,
     update: SlotUpdate,
@@ -257,106 +259,139 @@ fn mask_bbox(mask: &[bool], cols: u32, x_lo: u32, x_hi: u32, y_lo: u32, y_hi: u3
     }
 }
 
-/// Partition all dirty cells into 1 or 2 disjoint cell-aligned boxes, minimizing covered area.
-/// This turns L-shaped border glows or split edge animations into 2 tiny strips instead of a
-/// full-slot bounding box while guaranteeing every dirty cell is covered without overlap.
+fn best_two_split(mask: &[bool], cols: u32, bounds: CellBox) -> Option<(CellBox, CellBox, u64)> {
+    let mut best: Option<(CellBox, CellBox, u64)> = None;
+    for cut_y in bounds.y0 + 1..bounds.y1 {
+        if let (Some(a), Some(b)) = (
+            mask_bbox(mask, cols, bounds.x0, bounds.x1, bounds.y0, cut_y),
+            mask_bbox(mask, cols, bounds.x0, bounds.x1, cut_y, bounds.y1),
+        ) {
+            let area = a.area() + b.area();
+            if best.is_none_or(|(_, _, prev)| area < prev) {
+                best = Some((a, b, area));
+            }
+        }
+    }
+    for cut_x in bounds.x0 + 1..bounds.x1 {
+        if let (Some(a), Some(b)) = (
+            mask_bbox(mask, cols, bounds.x0, cut_x, bounds.y0, bounds.y1),
+            mask_bbox(mask, cols, cut_x, bounds.x1, bounds.y0, bounds.y1),
+        ) {
+            let area = a.area() + b.area();
+            if best.is_none_or(|(_, _, prev)| area < prev) {
+                best = Some((a, b, area));
+            }
+        }
+    }
+    best
+}
+
+/// Partition all dirty cells into 1 to 3 disjoint cell-aligned boxes, minimizing covered area.
+/// Turns L-shaped border glows into 2 tiny strips and 3-sided U-shapes (e.g. corner glow +
+/// dropdown shadow) into 3 tiny strips instead of promoting a noisy corner tile to ReplaceBase.
 fn decompose_dirty_cells(mask: &[bool], cols: u32, rows: u32) -> Vec<CellBox> {
     let Some(single) = mask_bbox(mask, cols, 0, cols, 0, rows) else {
         return Vec::new();
     };
     let single_area = single.area();
-    let mut best_pair: Option<(CellBox, CellBox, u64)> = None;
+    let best_pair = best_two_split(mask, cols, single);
 
+    // Check 3-box U-shape decomposition: split once horizontally or vertically along the top/bottom/left/right
+    // boundary and then split the larger half into two disjoint boxes.
+    let mut best_triple: Option<(CellBox, CellBox, CellBox, u64)> = None;
+    let try_split_second = |first: CellBox, second: CellBox, out: &mut Option<(CellBox, CellBox, CellBox, u64)>| {
+        if let Some((b1, b2, sub_area)) = best_two_split(mask, cols, second) {
+            let total = first.area() + sub_area;
+            if out.is_none_or(|(_, _, _, prev)| total < prev) {
+                *out = Some((first, b1, b2, total));
+            }
+        }
+    };
+    if let Some((a, b, _)) = best_pair {
+        try_split_second(a, b, &mut best_triple);
+        try_split_second(b, a, &mut best_triple);
+    }
+    // Also check a shallow strip cut on each side of `single` so U-shapes whose first 2-split didn't
+    // save area on its own still decompose cleanly into 3 thin strips.
     for cut_y in single.y0 + 1..single.y1 {
         if let (Some(a), Some(b)) = (
             mask_bbox(mask, cols, single.x0, single.x1, single.y0, cut_y),
             mask_bbox(mask, cols, single.x0, single.x1, cut_y, single.y1),
         ) {
-            let area = a.area() + b.area();
-            if best_pair.is_none_or(|(_, _, prev)| area < prev) {
-                best_pair = Some((a, b, area));
-            }
-        }
-    }
-    for cut_x in single.x0 + 1..single.x1 {
-        if let (Some(a), Some(b)) = (
-            mask_bbox(mask, cols, single.x0, cut_x, single.y0, single.y1),
-            mask_bbox(mask, cols, cut_x, single.x1, single.y0, single.y1),
-        ) {
-            let area = a.area() + b.area();
-            if best_pair.is_none_or(|(_, _, prev)| area < prev) {
-                best_pair = Some((a, b, area));
+            if a.area() < b.area() {
+                try_split_second(a, b, &mut best_triple);
+            } else {
+                try_split_second(b, a, &mut best_triple);
             }
         }
     }
 
+    let best_two_area = best_pair.map_or(single_area, |(_, _, a)| a);
+    if let Some((a, b, c, triple_area)) = best_triple
+        && triple_area * 100 <= best_two_area * 65
+        && triple_area * 100 <= single_area * 55
+    {
+        return vec![a, b, c];
+    }
     if let Some((a, b, pair_area)) = best_pair
         && pair_area * 100 <= single_area * 65
     {
-        vec![a, b]
-    } else {
-        vec![single]
+        return vec![a, b];
     }
+    vec![single]
 }
 
-fn pack_zero_alpha(rgba: &[u8]) -> Vec<u8> {
-    let pixel_count = rgba.len() / 4;
-    let mut bits = vec![0u8; pixel_count.div_ceil(8)];
-    for (idx, px) in rgba.chunks_exact(4).enumerate() {
-        if px[3] == 0 {
-            bits[idx >> 3] |= 1u8 << (idx & 7);
-        }
-    }
-    bits
-}
-
-fn is_overlay_exact_over_base(
-    sub_rgba: &[u8],
+/// Build an overlay RGBA buffer for `sub` that composites bit-identically over `base_rgba`
+/// under Porter-Duff SrcOver, or return `None` if any changed pixel cannot be represented
+/// without ghosting (causing the caller to promote the slot to a clean `ReplaceBase`).
+///
+/// Unchanged pixels (`cur == base`, including static semi-transparent `a=64` window borders)
+/// are masked to `[0, 0, 0, 0]` so SrcOver reproduces `base` without double-blending and
+/// unchanged padding inside cell-aligned boxes compresses to nearly zero wire bytes.
+fn build_exact_overlay_over_base(
+    slot_rgba: &[u8],
+    base_rgba: &[u8],
     slot_rect: Rect,
     sub: Rect,
-    base_zero_alpha: &[u8],
-) -> bool {
+) -> Option<Vec<u8>> {
+    if base_rgba.len() != slot_rgba.len() {
+        return None;
+    }
     let ox = (sub.x - slot_rect.x) as usize;
     let oy = (sub.y - slot_rect.y) as usize;
     let slot_w = slot_rect.w as usize;
     let sub_w = sub.w as usize;
+    let mut out = vec![0u8; sub.area() as usize * 4];
     for row in 0..sub.h as usize {
         let base_row = (oy + row) * slot_w + ox;
         let sub_row = row * sub_w;
         for col in 0..sub_w {
-            let a = sub_rgba[(sub_row + col) * 4 + 3];
-            if a == 255 {
+            let soff = (base_row + col) * 4;
+            let cur = &slot_rgba[soff..soff + 4];
+            let base = &base_rgba[soff..soff + 4];
+            if cur == base {
                 continue;
             }
-            if a == 0 {
-                let bidx = base_row + col;
-                if (base_zero_alpha[bidx >> 3] & (1u8 << (bidx & 7))) != 0 {
-                    continue;
-                }
+            if cur[3] == 255 || base[3] == 0 {
+                let doff = (sub_row + col) * 4;
+                out[doff..doff + 4].copy_from_slice(cur);
+                continue;
             }
-            return false;
+            return None;
         }
     }
-    true
+    Some(out)
 }
 
-fn copy_subrect_from_slot(slot_rgba: &[u8], slot_rect: Rect, sub: Rect) -> Vec<u8> {
-    let ox = (sub.x - slot_rect.x) as usize;
-    let oy = (sub.y - slot_rect.y) as usize;
-    let stride = slot_rect.w as usize * 4;
-    let row_len = sub.w as usize * 4;
-    let mut out = vec![0u8; sub.area() as usize * 4];
-    for row in 0..sub.h as usize {
-        let src = (oy + row) * stride + ox * 4;
-        out[row * row_len..(row + 1) * row_len].copy_from_slice(&slot_rgba[src..src + row_len]);
-    }
-    out
+fn cell_span_for(rect: Rect, cw: u32, ch: u32) -> Option<(u32, u32)> {
+    (rect.w > 0 && rect.h > 0 && rect.w % cw == 0 && rect.h % ch == 0)
+        .then_some((rect.w / cw, rect.h / ch))
 }
 
 fn encode_slot(
     slot_index: usize,
     slot: &Slot,
-    ids: (u32, u32),
+    ids: [u32; 3],
     canvas: &Canvas,
     cell: (u32, u32),
     premultiplied: bool,
@@ -364,13 +399,13 @@ fn encode_slot(
 ) -> Option<EncodedSlot> {
     let rect = slot.rect;
     let rgba = super::copy_rect(canvas, rect, premultiplied);
-    if slot.base_id.is_some() && slot.shown == rgba {
+    if slot.base_id.is_some() && *slot.shown == rgba {
         return None;
     }
 
     let mut old_overlay_ids: Vec<u32> = slot.overlays.iter().map(|ov| ov.id).collect();
     if super::transparent(canvas, rect) {
-        if slot.base_id.is_none() && old_overlay_ids.is_empty() && slot.shown == rgba {
+        if slot.base_id.is_none() && old_overlay_ids.is_empty() && *slot.shown == rgba {
             return None;
         }
         let mut deletes = Vec::with_capacity(old_overlay_ids.len() + 1);
@@ -380,7 +415,7 @@ fn encode_slot(
         deletes.append(&mut old_overlay_ids);
         return Some(EncodedSlot {
             slot_index,
-            rgba,
+            rgba: Arc::new(rgba),
             uploads: Vec::new(),
             deletes,
             update: SlotUpdate::Clear,
@@ -412,7 +447,7 @@ fn encode_slot(
             }
             return Some(EncodedSlot {
                 slot_index,
-                rgba,
+                rgba: Arc::new(rgba),
                 uploads: Vec::new(),
                 deletes: old_overlay_ids,
                 update: SlotUpdate::ReplaceOverlays { overlays: Vec::new() },
@@ -422,33 +457,25 @@ fn encode_slot(
         let rects: Vec<Rect> = boxes.into_iter().map(|b| b.to_canvas_rect(rect, cell)).collect();
         let covered_px: u64 = rects.iter().map(|r| r.area()).sum();
         if covered_px * 100 < rect.area() * 55 {
-            let sub_buffers: Vec<(Rect, Vec<u8>)> = rects
+            let sub_buffers: Option<Vec<(Rect, Vec<u8>)>> = rects
                 .into_iter()
                 .map(|sub| {
-                    let buf = copy_subrect_from_slot(&rgba, rect, sub);
-                    (sub, buf)
+                    build_exact_overlay_over_base(&rgba, &slot.base_rgba, rect, sub)
+                        .map(|buf| (sub, buf))
                 })
                 .collect();
-            // Overlays sit on top of `old_base` in GPUI using Porter-Duff SrcOver compositing.
-            // An overlay is pixel-exact over `old_base` iff every pixel is either fully opaque
-            // (`a == 255`) or transparent over an already-transparent base pixel (`a == 0` over
-            // `base_a == 0`, e.g., constant window padding). Semi-transparent chrome updates
-            // promote to full base replacement so old text never ghosts through.
-            if sub_buffers
-                .iter()
-                .all(|(sub, buf)| is_overlay_exact_over_base(buf, rect, *sub, &slot.base_zero_alpha))
-            {
-                let id_pair = [ids.0, ids.1];
+            if let Some(sub_buffers) = sub_buffers {
                 let mut uploads = Vec::with_capacity(sub_buffers.len());
                 let mut overlays = Vec::with_capacity(sub_buffers.len());
                 for (idx, (sub, sub_rgba)) in sub_buffers.into_iter().enumerate() {
-                    let id = id_pair[idx];
+                    let id = ids[idx];
                     let transmit_bytes =
                         crate::kitty::kitty_transmit_unplaced_inline(id, sub.w, sub.h, &sub_rgba, wrapper);
                     uploads.push(EncodedUpload {
                         id,
                         col1: 1 + sub.x / cw,
                         row1: 1 + sub.y / ch,
+                        cell_span: cell_span_for(sub, cw, ch),
                         raw_bytes: sub_rgba.len(),
                         transmit_bytes,
                     });
@@ -456,7 +483,7 @@ fn encode_slot(
                 }
                 return Some(EncodedSlot {
                     slot_index,
-                    rgba,
+                    rgba: Arc::new(rgba),
                     uploads,
                     deletes: old_overlay_ids,
                     update: SlotUpdate::ReplaceOverlays { overlays },
@@ -466,45 +493,45 @@ fn encode_slot(
         }
 
         // Promote to full base replacement (deletes old base AND any old overlays after new base is placed).
-        let base_id = ids.0;
+        let base_id = ids[0];
         let transmit_bytes =
             crate::kitty::kitty_transmit_unplaced_inline(base_id, rect.w, rect.h, &rgba, wrapper);
-        let base_zero_alpha = pack_zero_alpha(&rgba);
         let mut deletes = Vec::with_capacity(old_overlay_ids.len() + 1);
         deletes.push(old_base);
         deletes.append(&mut old_overlay_ids);
         return Some(EncodedSlot {
             slot_index,
-            rgba,
+            rgba: Arc::new(rgba),
             uploads: vec![EncodedUpload {
                 id: base_id,
                 col1: slot.col1,
                 row1: slot.row1,
+                cell_span: cell_span_for(rect, cw, ch),
                 raw_bytes: rect.area() as usize * 4,
                 transmit_bytes,
             }],
             deletes,
-            update: SlotUpdate::ReplaceBase { base_id, base_hashes: cur_hashes, base_zero_alpha },
+            update: SlotUpdate::ReplaceBase { base_id, base_hashes: cur_hashes },
             dirty_pixels: rect.area(),
         });
     }
 
     // Initial base tile upload (no prior base exists).
-    let base_id = ids.0;
+    let base_id = ids[0];
     let transmit_bytes = crate::kitty::kitty_transmit_unplaced_inline(base_id, rect.w, rect.h, &rgba, wrapper);
-    let base_zero_alpha = pack_zero_alpha(&rgba);
     Some(EncodedSlot {
         slot_index,
-        rgba,
+        rgba: Arc::new(rgba),
         uploads: vec![EncodedUpload {
             id: base_id,
             col1: slot.col1,
             row1: slot.row1,
+            cell_span: cell_span_for(rect, cw, ch),
             raw_bytes: rect.area() as usize * 4,
             transmit_bytes,
         }],
         deletes: old_overlay_ids,
-        update: SlotUpdate::ReplaceBase { base_id, base_hashes: cur_hashes, base_zero_alpha },
+        update: SlotUpdate::ReplaceBase { base_id, base_hashes: cur_hashes },
         dirty_pixels: rect.area(),
     })
 }
@@ -520,6 +547,26 @@ fn find_ack_reply(buf: &[u8], ack_id: u32) -> Option<std::ops::Range<usize>> {
     let tail = &buf[start + needle.len()..];
     let end = start + needle.len() + tail.windows(2).position(|w| w == b"\x1b\\")? + 2;
     Some(start..end)
+}
+
+/// Place an already-transmitted tile/overlay. Emitting explicit `c,r` cell spans keeps tiles
+/// seamlessly abutting across multi-DPI Herdr attachments (e.g. a 9x18 MacBook Pro cell grid
+/// viewed concurrently on a 14x28 5K display) while staying 1:1 pixel-exact when DPIs match.
+fn kitty_place_double_buffer(
+    image_id: u32,
+    cell_span: Option<(u32, u32)>,
+    z: i32,
+    wrapper: crate::Wrapper,
+) -> Vec<u8> {
+    let mut keys = format!("a=p,i={image_id},p={},C=1", crate::kitty::PLACEMENT_ID);
+    if let Some((cols, rows)) = cell_span {
+        keys.push_str(&format!(",c={cols},r={rows}"));
+    }
+    if z != 0 {
+        keys.push_str(&format!(",z={z}"));
+    }
+    let seq = format!("\x1b_G{keys},q=2\x1b\\");
+    wrapper.wrap(seq.as_bytes())
 }
 
 fn emit_batch(
@@ -539,7 +586,7 @@ fn emit_batch(
     for slot in batch {
         for up in &slot.uploads {
             dst.extend_from_slice(format!("\x1b[{};{}H", up.row1, up.col1).as_bytes());
-            dst.extend_from_slice(&crate::kitty::kitty_place_rows(up.id, None, (0, 0), z, wrapper));
+            dst.extend_from_slice(&kitty_place_double_buffer(up.id, up.cell_span, z, wrapper));
         }
     }
     // 3. Delete replaced and retired old IDs ONLY after every replacement is already visible.
@@ -615,9 +662,15 @@ impl Kitty {
                 }
             })
             .collect();
-        let candidate_ids: Vec<Option<(u32, u32)>> = dirty_flags
+        let candidate_ids: Vec<Option<[u32; 3]>> = dirty_flags
             .into_iter()
-            .map(|changed| changed.then(|| (self.double_buffer.alloc_id(), self.double_buffer.alloc_id())))
+            .map(|changed| {
+                changed.then(|| [
+                    self.double_buffer.alloc_id(),
+                    self.double_buffer.alloc_id(),
+                    self.double_buffer.alloc_id(),
+                ])
+            })
             .collect();
 
         let slots_ref = &self.double_buffer.slots;
@@ -640,19 +693,19 @@ impl Kitty {
         let mut dirty_pixels = 0u64;
         for item in &encoded {
             let slot = &mut self.double_buffer.slots[item.slot_index];
-            slot.shown = item.rgba.clone();
+            slot.shown = Arc::clone(&item.rgba);
             dirty_pixels += item.dirty_pixels;
             match &item.update {
                 SlotUpdate::Clear => {
                     slot.base_id = None;
                     slot.base_cell_hashes.clear();
-                    slot.base_zero_alpha.clear();
+                    slot.base_rgba = Arc::new(Vec::new());
                     slot.overlays.clear();
                 }
-                SlotUpdate::ReplaceBase { base_id, base_hashes, base_zero_alpha } => {
+                SlotUpdate::ReplaceBase { base_id, base_hashes } => {
                     slot.base_id = Some(*base_id);
                     slot.base_cell_hashes = base_hashes.clone();
-                    slot.base_zero_alpha = base_zero_alpha.clone();
+                    slot.base_rgba = Arc::clone(&item.rgba);
                     slot.overlays.clear();
                 }
                 SlotUpdate::ReplaceOverlays { overlays } => {
