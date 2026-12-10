@@ -97,6 +97,7 @@ pub struct Kitty {
     present: Presenter,
     patches: present::Patched,
     animation: present::Animation,
+    double_buffer: present::DoubleBuffer,
     highlight_transmits: bool,
     force_tiles: Option<bool>,
     present_at: Option<Instant>,
@@ -196,6 +197,7 @@ impl Kitty {
             present: Presenter::Full,
             patches: present::Patched::default(),
             animation: present::Animation::default(),
+            double_buffer: present::DoubleBuffer::default(),
             highlight_transmits: false,
             force_tiles: None,
             present_at: None,
@@ -279,6 +281,9 @@ impl Kitty {
         {
             pixel_core::logging::info("terminal", format!("frame transport forced to {forced:?}"));
             return Ok(forced);
+        }
+        if present::is_herdr_terminal(env) {
+            return Ok(FrameTransport::Inline);
         }
         let probe = self.probe_frames(tty)?;
         if probe == FrameProbe::Unanswered && self.wrapper.relayed() && !present::over_ssh(env) {
@@ -528,6 +533,7 @@ impl Kitty {
             }
             Presenter::Patched => self.draw_patched(frame, &mut out),
             Presenter::Animation => self.draw_animation(frame, &mut out),
+            Presenter::DoubleBuffer => self.draw_double_buffer(tty, frame, &mut out),
         };
         self.write_synchronized(&out)?;
         if self.present == Presenter::Patched && !self.patches.holds_a_frame() && let Some(model) = &self.screen_model {

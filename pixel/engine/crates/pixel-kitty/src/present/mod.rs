@@ -6,6 +6,7 @@ use crate::{Kitty, Tty, Vars, ask};
 use pixel_raster::Canvas;
 use pixel_core::surfaces::Rect;
 
+mod double_buffer;
 mod flash;
 mod animation;
 mod full;
@@ -18,6 +19,7 @@ mod screen;
 mod tiles;
 mod webview;
 
+pub(crate) use double_buffer::{DoubleBuffer, is_herdr_terminal};
 pub(crate) use flash::Flashes;
 pub(crate) use animation::Animation;
 pub(crate) use overlay::Overlay;
@@ -35,6 +37,7 @@ pub(crate) enum Presenter {
     Patched,
     // https://sw.kovidgoyal.net/kitty/graphics-protocol/#animation
     Animation,
+    DoubleBuffer,
 }
 
 const IMAGE_HEADER_BYTES: u64 = 150;
@@ -182,6 +185,7 @@ pub(super) fn select(
         Some("full") => Presenter::Full,
         Some("animation") if frame_edits && identity.animates_frames() => Presenter::Animation,
         Some("patched") => Presenter::Patched,
+        Some("double-buffer") => Presenter::DoubleBuffer,
         _ if identity.takes_patches() => Presenter::Patched,
         _ => Presenter::Full,
     };
@@ -327,7 +331,15 @@ impl Kitty {
         if wants_animation && !frame_edits {
             pixel_core::logging::warn("terminal", "animation was asked for but this terminal does not edit frames, choosing normally");
         }
-        let chosen = select(forced.as_deref(), self.wrapper.relayed(), self.identity, frame_edits);
+        let chosen = if forced.is_none()
+            && !self.wrapper.relayed()
+            && self.frames_are_inline()
+            && double_buffer::is_herdr_terminal(env)
+        {
+            Presenter::DoubleBuffer
+        } else {
+            select(forced.as_deref(), self.wrapper.relayed(), self.identity, frame_edits)
+        };
         pixel_core::logging::info(
             "terminal",
             format!("presenting frames as {chosen:?} (terminal {:?}, frame edits {frame_edits}, forced {:?})", self.identity, forced),
