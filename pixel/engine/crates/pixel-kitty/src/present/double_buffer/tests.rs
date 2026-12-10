@@ -119,6 +119,8 @@ struct SimPlacement {
     id: u32,
     x: u32,
     y: u32,
+    cols: Option<u32>,
+    rows: Option<u32>,
     z: i32,
     order: u64,
 }
@@ -315,10 +317,12 @@ impl LibGhosttyVtSim {
         let z: i32 = keys.get("z").and_then(|v| v.parse().ok()).unwrap_or(0);
         let ox: u32 = keys.get("X").and_then(|v| v.parse().ok()).unwrap_or(0);
         let oy: u32 = keys.get("Y").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cols: Option<u32> = keys.get("c").and_then(|v| v.parse().ok());
+        let rows: Option<u32> = keys.get("r").and_then(|v| v.parse().ok());
         let x = (self.cursor.1.saturating_sub(1)) * self.cell.0 + ox;
         let y = (self.cursor.0.saturating_sub(1)) * self.cell.1 + oy;
         self.order += 1;
-        self.placements.push(SimPlacement { id, x, y, z, order: self.order });
+        self.placements.push(SimPlacement { id, x, y, cols, rows, z, order: self.order });
     }
 
     fn delete_images(&mut self, keys: &HashMap<String, String>) {
@@ -341,6 +345,12 @@ impl LibGhosttyVtSim {
         }
     }
 
+    fn placement_dest_size(&self, p: &SimPlacement, img: &SimImage) -> (u32, u32) {
+        let dw = p.cols.map_or(img.width, |c| c * self.cell.0);
+        let dh = p.rows.map_or(img.height, |r| r * self.cell.1);
+        (dw, dh)
+    }
+
     fn region_fully_covered(&self, w: u32, h: u32) -> bool {
         if w == 0 || h == 0 {
             return true;
@@ -359,7 +369,8 @@ impl LibGhosttyVtSim {
             for &x in &xs {
                 let covered = self.placements.iter().any(|p| {
                     self.images.get(&p.id).is_some_and(|img| {
-                        x >= p.x && x < p.x + img.width && y >= p.y && y < p.y + img.height
+                        let (dw, dh) = self.placement_dest_size(p, img);
+                        x >= p.x && x < p.x + dw && y >= p.y && y < p.y + dh
                     })
                 });
                 if !covered {
@@ -378,17 +389,23 @@ impl LibGhosttyVtSim {
             let Some(img) = self.images.get(&p.id) else {
                 continue;
             };
-            for sy in 0..img.height {
-                let dy = p.y + sy;
+            let (dw, dh) = self.placement_dest_size(&p, img);
+            if dw == 0 || dh == 0 || img.width == 0 || img.height == 0 {
+                continue;
+            }
+            for ry in 0..dh {
+                let dy = p.y + ry;
                 if dy >= h {
                     break;
                 }
-                let copy_w = img.width.min(w.saturating_sub(p.x));
-                let src_start = (sy * img.width * 4) as usize;
+                let sy = ((u64::from(ry) * u64::from(img.height)) / u64::from(dh)) as u32;
+                let copy_w = dw.min(w.saturating_sub(p.x));
+                let src_row = (sy * img.width * 4) as usize;
                 let dst_start = ((dy * w + p.x) * 4) as usize;
-                for sx in 0..copy_w as usize {
-                    let s = &img.rgba[src_start + sx * 4..src_start + sx * 4 + 4];
-                    let d = &mut out[dst_start + sx * 4..dst_start + sx * 4 + 4];
+                for rx in 0..copy_w {
+                    let sx = ((u64::from(rx) * u64::from(img.width)) / u64::from(dw)) as usize;
+                    let s = &img.rgba[src_row + sx * 4..src_row + sx * 4 + 4];
+                    let d = &mut out[dst_start + rx as usize * 4..dst_start + rx as usize * 4 + 4];
                     let sa = u32::from(s[3]);
                     if sa == 255 {
                         d.copy_from_slice(s);
@@ -809,4 +826,186 @@ fn five_k_viewport_stays_below_herdr_gpui_128_image_cache_and_enforces_ack_backp
     }
     assert!(sim.peak_live_images <= 80);
     assert!(sim.max_unacked_bytes < 2_500_000);
+}
+
+#[test]
+fn static_semitransparent_border_stays_overlay_and_keeps_wire_bytes_tiny() {
+    let cell = (14, 28);
+    let mut tty = CaptureTty::new(cell);
+    let mut kitty = Kitty::new(
+        &mut tty,
+        &TestEnv(vec![("HC_TERMINAL_ID", "t168"), ("TERMINAL_BROWSER_FRAMES", "inline")]),
+    )
+    .unwrap();
+    let _ = tty.take_writes();
+
+    // 1120x420 noisy corner tile with a static 1px a=64 window border at x=1110 and y=416
+    // plus transparent outer padding (reproducing hetzner-devbox pos=(86, 241) verbatim).
+    let (w, h) = (1120u32, 420u32);
+    let mut base = Canvas::new(w, h);
+    let mut rng = Lcg(0xCAFE_BABE);
+    for y in 0..416u32 {
+        for x in 0..1110u32 {
+            let off = ((y * w + x) * 4) as usize;
+            let v = rng.next();
+            base.pixels[off] = (v & 0xff) as u8;
+            base.pixels[off + 1] = ((v >> 8) & 0xff) as u8;
+            base.pixels[off + 2] = ((v >> 16) & 0xff) as u8;
+            base.pixels[off + 3] = 255;
+        }
+    }
+    for y in 0..417u32 {
+        let off = ((y * w + 1110) * 4) as usize;
+        base.pixels[off..off + 4].copy_from_slice(&[231, 235, 243, 64]);
+    }
+    for x in 0..1111u32 {
+        let off = ((416 * w + x) * 4) as usize;
+        base.pixels[off..off + 4].copy_from_slice(&[231, 235, 243, 64]);
+    }
+
+    let mut sim = LibGhosttyVtSim::new(cell);
+    kitty.draw(&mut tty, whole_frame(&base, false)).unwrap();
+    let base_writes = tty.take_writes();
+    let base_wire: usize = base_writes.iter().map(Vec::len).sum();
+    for flush in &base_writes {
+        sim.feed_flush(flush, None);
+    }
+    assert!(base_wire > 500_000, "noisy base tile should be >500 KB, got {base_wire}");
+    assert_eq!(sim.render_canvas(w, h), base.pixels);
+
+    // Pulse opaque L-shaped AgentGlow strictly inside the a=64 border (same cell as x=1110 and y=416!).
+    let mut glow = clone_canvas(&base);
+    paint_rect(&mut glow, Rect { x: 1106, y: 0, w: 4, h: 416 }, [120, 170, 255, 255]);
+    paint_rect(&mut glow, Rect { x: 0, y: 412, w: 1110, h: 4 }, [120, 170, 255, 255]);
+
+    kitty.draw(&mut tty, whole_frame(&glow, false)).unwrap();
+    let glow_writes = tty.take_writes();
+    let glow_wire: usize = glow_writes.iter().map(Vec::len).sum();
+    for flush in &glow_writes {
+        sim.feed_flush(flush, Some((w, h)));
+    }
+    assert_eq!(sim.blank_transitions, 0);
+    assert!(
+        glow_wire < 20_000,
+        "L-shaped opaque glow next to unchanged a=64 border must stay a tiny overlay (<20 KB), got {glow_wire} B"
+    );
+    assert_eq!(
+        sim.render_canvas(w, h),
+        glow.pixels,
+        "static a=64 border must not double-blend under SrcOver"
+    );
+
+    // Turning glow back off must upload 0 bytes (delete overlays only) and restore base bit-identically.
+    kitty.draw(&mut tty, whole_frame(&base, false)).unwrap();
+    let off_writes = tty.take_writes();
+    let off_wire: usize = off_writes.iter().map(Vec::len).sum();
+    for flush in &off_writes {
+        sim.feed_flush(flush, Some((w, h)));
+    }
+    assert!(off_wire < 512, "restoring base should only delete overlays, got {off_wire} B");
+    assert_eq!(sim.render_canvas(w, h), base.pixels);
+}
+
+#[test]
+fn multi_dpi_cell_span_eliminates_tile_gaps_across_mismatched_herdr_clients() {
+    // Sender runs on mbp (9x18 cells, 160x48 = 1440x864); viewer is a 5K Mac (14x28 cells, 160x48 = 2240x1344).
+    let sender_cell = (9, 18);
+    let viewer_cell = (14, 28);
+    let (cols, rows) = (160u32, 48u32);
+    let (src_w, src_h) = (cols * sender_cell.0, rows * sender_cell.1);
+    let (dst_w, dst_h) = (cols * viewer_cell.0, rows * viewer_cell.1);
+
+    let mut tty = CaptureTty::new(sender_cell);
+    tty.screen = Screen { cols, rows, cell: Some(sender_cell) };
+    let mut kitty = Kitty::new(
+        &mut tty,
+        &TestEnv(vec![("HC_TERMINAL_ID", "t99"), ("TERMINAL_BROWSER_FRAMES", "inline")]),
+    )
+    .unwrap();
+    let _ = tty.take_writes();
+
+    let mut sim = LibGhosttyVtSim::new(viewer_cell);
+    let mut canvas = make_solid_canvas(src_w, src_h, [220, 230, 250, 255]);
+    kitty.draw(&mut tty, whole_frame(&canvas, false)).unwrap();
+    for flush in tty.take_writes() {
+        sim.feed_flush(&flush, None);
+    }
+
+    assert!(
+        sim.placements.iter().all(|p| p.cols.is_some() && p.rows.is_some()),
+        "every cell-aligned DoubleBuffer placement must emit c,r cell spans"
+    );
+    assert!(
+        sim.region_fully_covered(dst_w, dst_h),
+        "5K viewer ({dst_w}x{dst_h}) must have zero gaps when viewing mbp ({src_w}x{src_h}) tiles"
+    );
+    let rendered = sim.render_canvas(dst_w, dst_h);
+    let gap_pixels = rendered.chunks_exact(4).filter(|px| px[3] != 255).count();
+    assert_eq!(gap_pixels, 0, "multi-DPI render left {gap_pixels} uncovered gap pixels");
+
+    // Hover overlay must also scale cleanly with zero gaps and zero blank transitions.
+    paint_rect(&mut canvas, Rect { x: 270, y: 108, w: 360, h: 180 }, [110, 80, 240, 255]);
+    kitty.draw(&mut tty, whole_frame(&canvas, false)).unwrap();
+    for flush in tty.take_writes() {
+        sim.feed_flush(&flush, Some((dst_w, dst_h)));
+    }
+    assert_eq!(sim.blank_transitions, 0);
+    let rendered2 = sim.render_canvas(dst_w, dst_h);
+    assert_eq!(rendered2.chunks_exact(4).filter(|px| px[3] != 255).count(), 0);
+}
+
+#[test]
+fn premature_herdr_core_da1_reply_still_selects_double_buffer_and_parses_acks() {
+    struct PrematureDa1Tty {
+        inner: CaptureTty,
+    }
+    impl Tty for PrematureDa1Tty {
+        fn output(&self) -> io::Result<Output> {
+            self.inner.output()
+        }
+        fn read_reply(
+            &mut self,
+            timeout_ms: u64,
+            find: &mut dyn FnMut(&[u8]) -> Option<std::ops::Range<usize>>,
+        ) -> io::Result<bool> {
+            // Simulate herdr-core 0.1.20 answering DA1 before Herdr.app replies to probes.
+            if find(b"\x1b[?62;22c").is_some() {
+                return Ok(true);
+            }
+            self.inner.read_reply(timeout_ms, find)
+        }
+        fn host_send(&mut self, message: serde_json::Value) -> io::Result<()> {
+            self.inner.host_send(message)
+        }
+        fn host(&self) -> Option<Host> {
+            self.inner.host()
+        }
+        fn wrapper(&self) -> Wrapper {
+            self.inner.wrapper()
+        }
+        fn cell(&self) -> Option<(u32, u32)> {
+            self.inner.cell()
+        }
+        fn screen(&self) -> Option<Screen> {
+            self.inner.screen()
+        }
+    }
+
+    let mut tty = PrematureDa1Tty { inner: CaptureTty::new((14, 28)) };
+    let mut kitty = Kitty::new(
+        &mut tty,
+        &TestEnv(vec![("HC_TERMINAL_ID", "t168"), ("HC_TERMINAL_SOCKET", "/run/user/1000/herdr-core/default.sock")]),
+    )
+    .unwrap();
+    assert_eq!(kitty.transport, crate::FrameTransport::Inline);
+    assert_eq!(kitty.present, crate::present::Presenter::DoubleBuffer);
+
+    let _ = tty.inner.take_writes();
+    let canvas = make_solid_canvas(560, 280, [180, 200, 240, 255]);
+    kitty.draw(&mut tty, whole_frame(&canvas, false)).unwrap();
+    let mut sim = LibGhosttyVtSim::new((14, 28));
+    for flush in tty.inner.take_writes() {
+        sim.feed_flush(&flush, None);
+    }
+    assert_eq!(sim.render_canvas(560, 280), canvas.pixels);
 }
